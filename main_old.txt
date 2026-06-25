@@ -1,0 +1,704 @@
+
+# ============================================================
+# AWS Provider設定
+# ============================================================
+# TerraformがAWSを操作するための設定。
+# AWS CLIで作成済みの profile「kasai-admin-CLI」を使い、
+# 東京リージョン ap-northeast-1 にリソースを作成する。
+provider "aws" {
+  profile = "kasai-admin-CLI"
+  region  = "ap-northeast-1"
+}
+
+
+# ============================================================
+# VPC作成
+# ============================================================
+# AWS上に my-app 用の専用ネットワークを作成する。
+# CIDR 10.10.0.0/16 は、このVPC全体で使えるIPアドレス範囲。
+resource "aws_vpc" "my_app_iac_vpc" {
+  cidr_block = "10.10.0.0/16"
+
+  tags = {
+    Name = "my-app-iac-vpc"
+  }
+}
+
+
+# ============================================================
+# Public Subnet 作成 ap-northeast-1a
+# ============================================================
+# VPC内にパブリックサブネットを作成する。
+# ap-northeast-1a に配置する1つ目のサブネット。
+#
+# map_public_ip_on_launch = true により、
+# このサブネットでEC2を起動すると自動でパブリックIPが付与される。
+resource "aws_subnet" "public_subnet_1a" {
+  vpc_id                  = aws_vpc.my_app_iac_vpc.id
+  cidr_block              = "10.10.1.0/24"
+  availability_zone       = "ap-northeast-1a"
+  map_public_ip_on_launch = true
+
+  tags = {
+    Name = "my-app-public-subnet-1a"
+  }
+}
+
+
+# ============================================================
+# Public Subnet 作成 ap-northeast-1c
+# ============================================================
+# ALBをマルチAZ構成にするため、別AZにもサブネットを作成する。
+# ap-northeast-1c に配置する2つ目のサブネット。
+resource "aws_subnet" "public_subnet_1c" {
+  vpc_id                  = aws_vpc.my_app_iac_vpc.id
+  cidr_block              = "10.10.2.0/24"
+  availability_zone       = "ap-northeast-1c"
+  map_public_ip_on_launch = true
+
+  tags = {
+    Name = "my-app-public-subnet-1c"
+  }
+}
+
+
+# ============================================================
+# Internet Gateway作成
+# ============================================================
+# VPCをインターネットに接続するための出入口。
+# これだけでは通信できず、Route Tableでルート設定も必要。
+resource "aws_internet_gateway" "main_igw" {
+  vpc_id = aws_vpc.my_app_iac_vpc.id
+
+  tags = {
+    Name = "my-app-igw"
+  }
+}
+
+
+# ============================================================
+# Public Route Table作成
+# ============================================================
+# パブリックサブネットからインターネットへ通信するためのルートテーブル。
+#
+# 0.0.0.0/0 は「すべてのIPv4アドレス宛て」という意味。
+# VPC外への通信を Internet Gateway に向ける。
+resource "aws_route_table" "public_rt" {
+  vpc_id = aws_vpc.my_app_iac_vpc.id
+
+  route {
+    cidr_block = "0.0.0.0/0"
+    gateway_id = aws_internet_gateway.main_igw.id
+  }
+
+  tags = {
+    Name = "my-app-public-rt"
+  }
+}
+
+
+# ============================================================
+# Route Table Association 1a
+# ============================================================
+# public_subnet_1a に public_rt を関連付ける。
+# これにより、1a側のサブネットがインターネットへ出られるようになる。
+resource "aws_route_table_association" "public_subnet_1a_assoc" {
+  subnet_id      = aws_subnet.public_subnet_1a.id
+  route_table_id = aws_route_table.public_rt.id
+}
+
+
+# ============================================================
+# Route Table Association 1c
+# ============================================================
+# public_subnet_1c にも同じ public_rt を関連付ける。
+# これにより、1c側のサブネットもインターネットへ出られるようになる。
+resource "aws_route_table_association" "public_subnet_1c_assoc" {
+  subnet_id      = aws_subnet.public_subnet_1c.id
+  route_table_id = aws_route_table.public_rt.id
+}
+
+
+# ============================================================
+# EC2用 Security Group作成
+# ============================================================
+# EC2インスタンスに適用するセキュリティグループ。
+# 現在は学習用として HTTP 80番 と SSH 22番 を外部公開している。
+#
+# 注意:
+# SSH 22番を 0.0.0.0/0 で開けるのは本番では危険。
+# 最終的には自分のIPだけ許可するか、Session Managerを使って22番を閉じる。
+resource "aws_security_group" "web_sg" {
+  name        = "my-app-web-sg"
+  description = "web Security Group"
+  vpc_id      = aws_vpc.my_app_iac_vpc.id
+
+  # HTTP通信を許可
+  # ブラウザからEC2のnginxへアクセスするための設定。
+  ingress {
+    from_port   = 80
+    to_port     = 80
+    protocol    = "tcp"
+    cidr_blocks = ["0.0.0.0/0"]
+  }
+
+  # SSH通信を許可
+  # PowerShellなどからSSH接続するための設定。
+  # 学習中は便利だが、本番では全開放しない。
+ # ingress {
+ #   from_port   = 22
+ #   to_port     = 22
+ #   protocol    = "tcp"
+ #   cidr_blocks = ["0.0.0.0/0"]
+ # }
+
+  # EC2から外部への通信をすべて許可
+  # apt update や nginxインストールなどで外部通信が必要。
+  egress {
+    from_port   = 0
+    to_port     = 0
+    protocol    = "-1"
+    cidr_blocks = ["0.0.0.0/0"]
+  }
+
+  tags = {
+    Name = "my-app-web-sg"
+  }
+}
+
+
+# ============================================================
+# Ubuntu AMI ID取得
+# ============================================================
+# Ubuntu 24.04 の最新AMI IDを SSM Parameter Store から取得する。
+#
+# resource ではなく data を使っている理由:
+# AMIを新規作成するのではなく、AWS側にある既存情報を参照するため。
+data "aws_ssm_parameter" "ubuntu_ami" {
+  name = "/aws/service/canonical/ubuntu/server/24.04/stable/current/amd64/hvm/ebs-gp3/ami-id"
+}
+
+
+# ============================================================
+# EC2 Web Server 1 作成
+# ============================================================
+# 1台目のWebサーバー。
+# public_subnet_1a に配置する。
+#
+# 起動時に user_data で nginx をインストールし、
+# ホスト名を表示する簡単なWebページを作成する。
+resource "aws_instance" "web_server_1" {
+  ami           = data.aws_ssm_parameter.ubuntu_ami.value
+  instance_type = "t2.micro"
+  
+  subnet_id              = aws_subnet.public_subnet_1a.id
+  vpc_security_group_ids = [aws_security_group.web_sg.id]
+  key_name               = "my-app-keypair"
+  iam_instance_profile = aws_iam_instance_profile.ec2_ssm_profile.name
+
+  tags = {
+    Name = "my-app-iac-ec2"
+  }
+
+  # user_dataを変更した場合、EC2を作り直して反映する。
+  # 学習中は分かりやすいが、EC2が再作成される点に注意。
+  user_data_replace_on_change = true
+
+  # EC2初回起動時に実行されるスクリプト。
+  # nginxをインストールし、index.htmlにホスト名を書き込む。
+  # ALBでアクセスしたときに、どちらのEC2へ振り分けられたか確認できる。
+user_data = <<-EOF
+#!/bin/bash
+apt update -y
+apt install -y nginx snapd
+snap install amazon-ssm-agent --classic
+systemctl enable snap.amazon-ssm-agent.amazon-ssm-agent.service
+systemctl start snap.amazon-ssm-agent.amazon-ssm-agent.service
+echo "Hello from $(hostname)" > /var/www/html/index.html
+systemctl enable nginx
+systemctl start nginx
+EOF
+}
+
+
+# ============================================================
+# EC2 Web Server 2 作成
+# ============================================================
+# 2台目のWebサーバー。
+# public_subnet_1c に配置する。
+#
+# 1台目とは別AZに配置することで、ALBの振り分け確認ができる。
+resource "aws_instance" "web_server_2" {
+  ami           = data.aws_ssm_parameter.ubuntu_ami.value
+  instance_type = "t2.micro"
+
+  subnet_id              = aws_subnet.public_subnet_1c.id
+  vpc_security_group_ids = [aws_security_group.web_sg.id]
+  key_name               = "my-app-keypair"
+  iam_instance_profile = aws_iam_instance_profile.ec2_ssm_profile.name
+
+  tags = {
+    Name = "my-app-iac-ec2-2"
+  }
+
+  # user_data変更時にEC2を作り直して反映する。
+  user_data_replace_on_change = true
+
+  # 1台目と同じく nginx を自動セットアップする。
+user_data = <<-EOF
+#!/bin/bash
+apt update -y
+apt install -y nginx snapd
+snap install amazon-ssm-agent --classic
+systemctl enable snap.amazon-ssm-agent.amazon-ssm-agent.service
+systemctl start snap.amazon-ssm-agent.amazon-ssm-agent.service
+echo "Hello from $(hostname)" > /var/www/html/index.html
+systemctl enable nginx
+systemctl start nginx
+EOF
+}
+
+
+# ============================================================
+# ALB用 Security Group作成
+# ============================================================
+# Application Load Balancer に適用するセキュリティグループ。
+# 外部からALBの80番HTTPアクセスを許可する。
+resource "aws_security_group" "alb_sg" {
+  name        = "my-app-alb-sg"
+  description = "ALB Security Group"
+  vpc_id      = aws_vpc.my_app_iac_vpc.id
+
+  # 外部からALBへのHTTPアクセスを許可。
+  ingress {
+    from_port   = 80
+    to_port     = 80
+    protocol    = "tcp"
+    cidr_blocks = ["0.0.0.0/0"]
+  }
+
+  # ALBからターゲットのEC2へ通信するため、アウトバウンドを許可。
+  egress {
+    from_port   = 0
+    to_port     = 0
+    protocol    = "-1"
+    cidr_blocks = ["0.0.0.0/0"]
+  }
+
+  tags = {
+    Name = "my-app-alb-sg"
+  }
+}
+
+
+# ============================================================
+# Target Group作成
+# ============================================================
+# ALBが通信を振り分ける先のグループ。
+# このTarget GroupにEC2を登録する。
+resource "aws_lb_target_group" "web_tg" {
+  name     = "my-app-web-tg"
+  port     = 80
+  protocol = "HTTP"
+  vpc_id   = aws_vpc.my_app_iac_vpc.id
+
+  # ヘルスチェック設定。
+  # ALBがEC2の "/" にアクセスして正常性を確認する。
+  # traffic-port は Target Group で指定した port 80 を使うという意味。
+  health_check {
+    path = "/"
+    port = "traffic-port"
+  }
+
+  tags = {
+    Name = "my-app-web-tg"
+  }
+}
+
+
+# ============================================================
+# Target GroupへEC2 1台目を登録
+# ============================================================
+# web_server_1 を Target Group に登録する。
+# ALBからこのEC2の80番ポートへ通信が流れる。
+resource "aws_lb_target_group_attachment" "web1" {
+  target_group_arn = aws_lb_target_group.web_tg.arn
+  target_id        = aws_instance.web_server_1.id
+  port             = 80
+}
+
+
+# ============================================================
+# Target GroupへEC2 2台目を登録
+# ============================================================
+# web_server_2 も Target Group に登録する。
+# これでALBが2台のEC2へ振り分けられる。
+resource "aws_lb_target_group_attachment" "web2" {
+  target_group_arn = aws_lb_target_group.web_tg.arn
+  target_id        = aws_instance.web_server_2.id
+  port             = 80
+}
+
+
+# ============================================================
+# Application Load Balancer作成
+# ============================================================
+# インターネット向けのALBを作成する。
+#
+# internal = false:
+# 外部公開用のALBにする。
+#
+# load_balancer_type = "application":
+# HTTP/HTTPS向けのApplication Load Balancerを作成する。
+#
+# subnets:
+# 1aと1cの2つのパブリックサブネットに配置する。
+resource "aws_lb" "app_alb" {
+  name               = "my-app-iac-alb"
+  internal           = false
+  load_balancer_type = "application"
+  security_groups    = [aws_security_group.alb_sg.id]
+
+  subnets = [
+    aws_subnet.public_subnet_1a.id,
+    aws_subnet.public_subnet_1c.id
+  ]
+
+  tags = {
+    Name = "my-app-iac-alb"
+  }
+}
+
+
+# ============================================================
+# ALB Listener作成
+# ============================================================
+# ALBの80番ポートでHTTP通信を待ち受ける設定。
+# 通信が来たらTarget Groupへ転送する。
+resource "aws_lb_listener" "http" {
+  load_balancer_arn = aws_lb.app_alb.arn
+  port              = 80
+  protocol          = "HTTP"
+
+  # デフォルトアクション。
+  # 受け取ったHTTPリクエストを web_tg に転送する。
+  default_action {
+    type             = "forward"
+    target_group_arn = aws_lb_target_group.web_tg.arn
+  }
+}
+
+
+# ============================================================
+# CloudFront Distribution作成
+# ============================================================
+# CloudFrontをALBの前段に配置する。
+#
+# 通信の流れ:
+# ユーザー → CloudFront → ALB → Target Group → EC2
+resource "aws_cloudfront_distribution" "app_cf" {
+  enabled = true
+
+  # ------------------------------------------------------------
+  # Origin設定
+  # ------------------------------------------------------------
+  # CloudFrontから見た接続先を指定する。
+  # 今回はALBをOriginにする。
+  origin {
+    domain_name = aws_lb.app_alb.dns_name
+    origin_id   = "my-app-alb-origin"
+
+    # ALBはS3ではなくカスタムオリジンなので custom_origin_config を使う。
+    custom_origin_config {
+      http_port  = 80
+      https_port = 443
+
+      # CloudFrontからALBへはHTTPで接続する。
+      # 学習用ならOKだが、本番ではHTTPS化を検討する。
+      origin_protocol_policy = "http-only"
+
+      # HTTPS接続時に利用できるTLSバージョン。
+      # 今回は http-only なので実質あまり使わないが、設定として必要。
+      origin_ssl_protocols = ["TLSv1.2"]
+    }
+  }
+
+  # ------------------------------------------------------------
+  # Default Cache Behavior
+  # ------------------------------------------------------------
+  # CloudFrontの基本動作設定。
+  # どのOriginへ転送するか、HTTP/HTTPSをどう扱うか、
+  # どのHTTPメソッドを許可するかを指定する。
+  default_cache_behavior {
+    target_origin_id = "my-app-alb-origin"
+
+    # allow-all は HTTP / HTTPS の両方を許可する。
+    # 本番では redirect-to-https にすることが多い。
+    viewer_protocol_policy = "allow-all"
+
+    # CloudFrontが受け付けるHTTPメソッド。
+    allowed_methods = ["GET", "HEAD", "OPTIONS"]
+
+    # CloudFrontがキャッシュするHTTPメソッド。
+    cached_methods = ["GET", "HEAD"]
+
+    # クエリ文字列やCookieをOriginへ転送する設定。
+    # 動的アプリでは必要になることがある。
+    # ただし、Cookieを全部転送するとキャッシュ効率は下がりやすい。
+    forwarded_values {
+      query_string = true
+
+      cookies {
+        forward = "all"
+      }
+    }
+  }
+
+  # ------------------------------------------------------------
+  # 地理的制限
+  # ------------------------------------------------------------
+  # restriction_type = "none" なので、国別のアクセス制限はしない。
+  restrictions {
+    geo_restriction {
+      restriction_type = "none"
+    }
+  }
+
+  # ------------------------------------------------------------
+  # CloudFront証明書設定
+  # ------------------------------------------------------------
+  # CloudFront標準ドメイン用の証明書を使用する。
+  # xxxxx.cloudfront.net のHTTPSアクセスが可能。
+  #
+  # 独自ドメインを使う場合は、ACM証明書と aliases の設定が必要。
+  viewer_certificate {
+    cloudfront_default_certificate = true
+  }
+
+  tags = {
+    Name = "my-app-iac-cloudfront"
+  }
+}
+
+
+# ============================================================
+# Output
+# ============================================================
+# terraform apply 後に CloudFront のドメイン名を表示する。
+# 表示された xxxxx.cloudfront.net にアクセスして動作確認する。
+output "cloudfront_domain_name" {
+  value = aws_cloudfront_distribution.app_cf.domain_name
+}
+
+
+
+resource "aws_cloudwatch_metric_alarm" "web_server_1_cpu_high" {
+  alarm_name          = "my-app-web-server-1-cpu-high"
+  comparison_operator = "GreaterThanOrEqualToThreshold"
+  evaluation_periods  = 2
+  metric_name         = "CPUUtilization"
+  namespace           = "AWS/EC2"
+  period              = 60
+  statistic           = "Average"
+  threshold           = 80
+  alarm_description   = "EC2 web_server_1 CPU utilization is high"
+
+  dimensions = {
+    InstanceId = aws_instance.web_server_1.id
+  }
+
+  tags = {
+    Name = "my-app-web-server-1-cpu-high"
+  }
+}
+
+resource "aws_cloudwatch_metric_alarm" "web_server_2_cpu_high" {
+  alarm_name          = "my-app-web-server-2-cpu-high"
+  comparison_operator = "GreaterThanOrEqualToThreshold"
+  evaluation_periods  = 2
+  metric_name         = "CPUUtilization"
+  namespace           = "AWS/EC2"
+  period              = 60
+  statistic           = "Average"
+  threshold           = 80
+  alarm_description   = "EC2 web_server_2 CPU utilization is high"
+
+  dimensions = {
+    InstanceId = aws_instance.web_server_2.id
+  }
+
+  tags = {
+    Name = "my-app-web-server-2-cpu-high"
+  }
+}
+
+
+resource "aws_s3_bucket" "cloudtrail_logs" {
+  bucket = "my-app-iac-cloudtrail-392568849338"
+
+  force_destroy = true
+
+  tags = {
+    Name = "my-app-iac-cloudtrail-logs"
+  }
+}
+
+resource "aws_s3_bucket_policy" "cloudtrail_logs_policy" {
+  bucket = aws_s3_bucket.cloudtrail_logs.id
+
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [
+      {
+        Sid    = "AWSCloudTrailAclCheck"
+        Effect = "Allow"
+        Principal = {
+          Service = "cloudtrail.amazonaws.com"
+        }
+        Action   = "s3:GetBucketAcl"
+        Resource = aws_s3_bucket.cloudtrail_logs.arn
+      },
+      {
+        Sid    = "AWSCloudTrailWrite"
+        Effect = "Allow"
+        Principal = {
+          Service = "cloudtrail.amazonaws.com"
+        }
+        Action = "s3:PutObject"
+        Resource = "${aws_s3_bucket.cloudtrail_logs.arn}/AWSLogs/392568849338/*"
+        Condition = {
+          StringEquals = {
+            "s3:x-amz-acl" = "bucket-owner-full-control"
+          }
+        }
+      }
+    ]
+  })
+}
+
+resource "aws_cloudtrail" "main" {
+  name                          = "my-app-iac-cloudtrail"
+  s3_bucket_name                = aws_s3_bucket.cloudtrail_logs.id
+  include_global_service_events = true
+  is_multi_region_trail         = true
+  enable_logging                = true
+
+  depends_on = [
+    aws_s3_bucket_policy.cloudtrail_logs_policy
+  ]
+
+  tags = {
+    Name = "my-app-iac-cloudtrail"
+  }
+}
+
+
+resource "aws_cloudwatch_log_group" "vpc_flow_logs" {
+  name              = "/aws/vpc/my-app-iac-flow-logs"
+  retention_in_days = 7
+
+  tags = {
+    Name = "my-app-iac-vpc-flow-logs"
+  }
+}
+
+resource "aws_iam_role" "vpc_flow_logs_role" {
+  name = "my-app-iac-vpc-flow-logs-role"
+
+  assume_role_policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [
+      {
+        Effect = "Allow"
+        Principal = {
+          Service = "vpc-flow-logs.amazonaws.com"
+        }
+        Action = "sts:AssumeRole"
+      }
+    ]
+  })
+
+  tags = {
+    Name = "my-app-iac-vpc-flow-logs-role"
+  }
+}
+
+resource "aws_iam_role_policy" "vpc_flow_logs_policy" {
+  name = "my-app-iac-vpc-flow-logs-policy"
+  role = aws_iam_role.vpc_flow_logs_role.id
+
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [
+      {
+        Effect = "Allow"
+        Action = [
+          "logs:CreateLogStream",
+          "logs:PutLogEvents",
+          "logs:DescribeLogGroups",
+          "logs:DescribeLogStreams"
+        ]
+        Resource = "*"
+      }
+    ]
+  })
+}
+
+resource "aws_flow_log" "vpc_flow_logs" {
+  log_destination      = aws_cloudwatch_log_group.vpc_flow_logs.arn
+  iam_role_arn         = aws_iam_role.vpc_flow_logs_role.arn
+  traffic_type         = "ALL"
+  vpc_id               = aws_vpc.my_app_iac_vpc.id
+
+  tags = {
+    Name = "my-app-iac-vpc-flow-logs"
+  }
+}
+
+
+resource "aws_iam_role" "ec2_ssm_role" {
+  name = "my-app-iac-ec2-ssm-role"
+
+  assume_role_policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [
+      {
+        Effect = "Allow"
+        Principal = {
+          Service = "ec2.amazonaws.com"
+        }
+        Action = "sts:AssumeRole"
+      }
+    ]
+  })
+
+  tags = {
+    Name = "my-app-iac-ec2-ssm-role"
+  }
+}
+
+resource "aws_iam_role_policy_attachment" "ec2_ssm_policy" {
+  role       = aws_iam_role.ec2_ssm_role.name
+  policy_arn = "arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore"
+}
+
+
+resource "aws_iam_instance_profile" "ec2_ssm_profile" {
+  name = "my-app-iac-ec2-ssm-profile"
+  role = aws_iam_role.ec2_ssm_role.name
+}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
